@@ -1,128 +1,74 @@
 # linuxmeeter
 
-A VoiceMeeter-style virtual audio mixer for Linux, built natively on
-**PipeWire**. Route any app or microphone through gated, compressed, EQ'd
-channel strips into hardware outputs and virtual microphones that Discord,
-OBS, or any recorder can use.
+A [PipeWire](https://pipewire.org/) mixer for Linux. Send apps and microphones to
+headphones, speakers, and virtual microphones, then record any mix as a stereo WAV.
 
-![linuxmeeter](docs/screenshot.png)
+![linuxmeeter with five inputs, five buses, and the recorder set to B1 and B3](docs/screenshot.png)
 
-## Features
+To stream the mic, chat, and game without music, select **Stream (B1)** as
+the audio input in OBS. In the setup above, recording **B1 + B3** adds the
+music from **Soundtrack (B3)** to the local copy only.
 
-- **Input strips** — hardware strips capture real devices (mic, line in);
-  virtual strips appear as output devices apps can play into
-  (System / Music / Chat out of the box). Add, rename and remove inputs
-  while the mixer is running.
-- **Recorder and player** — record multiple buses into one 48 kHz, 16-bit
-  stereo WAV and play files through the same buses. Switch routes live.
-- **Per-strip DSP** — gate, compressor (with transfer-curve editor),
-  4-band parametric EQ with an interactive response curve, and a
-  VoiceMeeter-style **voice color** XY pad — all powered by the
-  [LSP](https://lsp-plug.in) LV2 plugins inside PipeWire filter-chains
+## Route audio
 
-  ![EQ panel](docs/screenshot-eq.png)
+1. Choose a microphone under **Hardware**. For app audio, set the app's output
+   to a **Virtual** input such as **Music**. **DEFAULT OUT** sends desktop
+   audio to the first virtual input.
+2. Use the buttons below each input to choose its destinations. **A** buses
+   feed hardware outputs. **B** buses appear as microphones in apps such as
+   Discord and OBS.
+3. Add inputs with **+** and buses with **+A** or **+B**. Click a name to
+   rename or remove it. Resize the window to fit your mixer.
 
-  ![Dynamics panel](docs/screenshot-dyn.png)
+Each input has a four-band **EQ**, a voice color pad, and **DYN** controls
+for the compressor and gate. Each bus has its own fader, mute, and limiter.
 
-- **Output buses** — add and remove hardware outputs (A) and **virtual
-  microphones** (B). Each bus has its own fader, mute and limiter.
-- **Routing matrix** — a button per bus on every input, applied as live
-  PipeWire links; mute/solo; peak/RMS metering with clip latch at 30 fps
-- **Default-output takeover** — one click sets the first virtual strip
-  (initially System) as the default sink for desktop audio
-- **Profiles** — mixer settings persist to `~/.config/linuxmeeter/` (TOML,
-  hand-editable) and restores on launch; tray icon + close-to-tray +
-  optional autostart keep your devices alive from login
-- **Clean by design** — all virtual devices live in-process and vanish
-  completely when the app exits; WirePlumber is never left managing our
-  volumes
+<p align="center">
+  <img src="docs/screenshot-eq.png" alt="Microphone EQ with four adjustable bands" width="48%">
+  <img src="docs/screenshot-dyn.png" alt="Microphone compressor and gate settings" width="48%">
+</p>
 
-## Window layout
+## Record and play
 
-Resize the mixer with the bottom-right grip or use the maximize button.
-Groups wrap as space runs out. Scroll down to reach the other rows.
-This layout adapts [KianJRoss's upstream window changes](https://github.com/dslapelis/linuxmeeter/pull/10).
+The **Recorder** above the bus faders shares one set of **I/O** buttons for
+recording and playback. Click to combine buses or **Shift-click** to switch
+to one bus, even while recording.
 
-## Managing inputs and buses
+- Choose a folder once. **Record** starts a new timestamped WAV immediately
+  (48 kHz, 16-bit stereo). **Stop** saves it.
+- **Open file…** or **Last recording** loads a track. Press **Play** to start.
+- Clear all routes to record silence. Playback keeps advancing silently
+  until you select a bus again.
 
-Use **+** beside **Hardware** or **Virtual**. A new virtual input feeds
-only A1 if it exists. Choose its name as the playback device in the app you want to mix.
-A new hardware input starts with all routes off. You can leave its device
-**Unassigned** and select a microphone later.
+The recorder sums the selected buses after their limiters, including any
+playback. Duplicate signals add together and can clip. Each WAV is limited
+to just under 4 GiB (about 6 hours).
 
-Click an input name to rename it or choose **Remove…**. Changes are saved to
-the current profile. Renaming keeps the same PipeWire node name, routing and
-effects. Playback through that input may pause briefly while its display name
-updates. If **Default Out** is on, removing the first virtual input moves the
-default to the next one. Removing the last virtual input turns takeover off.
+Closing the window keeps the mixer running in the tray. **Quit** finalizes
+any recording and removes the virtual devices. Settings persist in
+`~/.config/linuxmeeter/`. Older releases cannot load profiles with buses
+beyond A2 or B2.
 
-Use **+A** to choose a hardware output or **+B** to create a virtual
-microphone. New buses start with no inputs routed. Click a bus name to
-rename or remove it. Removing a bus also removes its routes. Other bus IDs
-stay unchanged, and deleted IDs are never reused. A bus in use by the
-recorder or player must be deselected there before removal.
+## Build and install
 
-Existing four-bus profiles load directly. Once you add buses beyond A2 or
-B2, use this build to open the profile. Older releases cannot read those IDs.
-
-## Recording and playing audio
-
-The **Recorder** sits above the bus faders. The top bar shortcut scrolls
-to it and provides stop buttons while audio is running.
-
-- **Recording folder** defaults to your Music directory, or your home folder
-  if Music is unavailable. Choose a folder or type an existing absolute path
-  (including `~/…`). Press Enter or leave the field to save the change. The
-  folder is remembered across sessions in `linuxmeeter/recorder.toml` under
-  your XDG configuration directory.
-- **Record** starts a new timestamped stereo WAV immediately. **Stop** saves
-  the take. Existing files are never overwritten. You can start with no
-  buses selected and record silence for as long as you need.
-- **Open file…** or **Last recording** loads a file without playing it.
-  **Play** starts playback. The last finished take stays available during
-  the next recording in the same session.
-- Use the shared **I/O** buttons to toggle any combination of A and B buses.
-  **Shift-click** to switch to just one bus. Changes apply to recording
-  and playback together, even while both are running. Clearing the selection
-  records silence and keeps playback advancing without sending it anywhere.
-
-The player feeds each selected bus before its fader and limiter. The recorder
-sums their post-limiter signals into one file, including any playback.
-A signal present on multiple selected buses adds together and may clip.
-Audio keeps running when the mixer is hidden in the tray. **Quit** stops
-playback and finalizes the recording. A single WAV is limited to just under
-4 GiB (about 6 h 12 min).
-
-## Requirements
-
-- PipeWire ≥ 1.0 with WirePlumber (the pulse compatibility layer is used by
-  most apps, but linuxmeeter itself talks native PipeWire)
-- `lsp-plugins-lv2` (gate/compressor/EQ/limiter DSP)
-- `pw-record` and `pw-play` from the PipeWire tools. Playback formats depend
-  on the installed decoder. The audio tests also use `pw-dump`.
-- `webkit2gtk-4.1`, `gtk3`, `libayatana-appindicator` (UI shell + tray)
-
-## Building
+- **Runtime** — PipeWire 1.0+, WirePlumber, `pw-record`, `pw-play`,
+  [LSP LV2 plugins](https://lsp-plug.in/), GTK 3, WebKitGTK 4.1, and libayatana-appindicator.
+- **Build tools** — Rust, Cargo, Node.js, pnpm, pkg-config, Make, and the
+  development headers for the native libraries.
 
 ```sh
-pnpm install
-pnpm tauri dev          # development (mixer runs against your live graph)
-pnpm tauri build --no-bundle   # release binary at target/release/linuxmeeter
+pnpm install --frozen-lockfile
+make install-app
+~/.local/bin/linuxmeeter
 ```
 
-Arch users: see `packaging/PKGBUILD`.
+Use `make build` to build without installing. For development, `pnpm dev` runs
+a browser preview with simulated audio. `pnpm tauri dev` uses the live PipeWire
+session. `make test-all` includes audio tests on a private PipeWire instance.
 
-## Development notes
+## Credits and license
 
-- `pnpm dev` in a plain browser runs the full UI against a **mock backend**
-  with simulated meters — the design-iteration environment.
-- The workspace splits into `lm-protocol` (shared types), `lm-engine`
-  (all PipeWire code, testable headless — see `examples/`), and `src-tauri`
-  (shell + IPC).
-- `cargo run --example graph -p lm-engine` drives the full audio topology
-  from a REPL without the UI.
+Fork of [dslapelis/linuxmeeter](https://github.com/dslapelis/linuxmeeter).
+The resizable layout adapts [KianJRoss's window changes](https://github.com/dslapelis/linuxmeeter/pull/10).
 
-## License
-
-GPL-3.0-or-later. Bundled fonts (Inter, JetBrains Mono) are under the SIL
-Open Font License.
+[GPL-3.0-or-later](LICENSE). Inter and JetBrains Mono use the SIL Open Font License.
