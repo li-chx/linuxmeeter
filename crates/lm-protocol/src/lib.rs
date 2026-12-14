@@ -6,19 +6,76 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum BusId {
-    A1,
-    A2,
-    B1,
-    B2,
+#[serde(rename_all = "lowercase")]
+pub enum BusKind {
+    Hardware,
+    Virtual,
+}
+
+/// A positive number in either the hardware (A) or virtual microphone (B) family.
+/// The wire format and TOML route keys stay human-readable, including for old profiles.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BusId {
+    kind: BusKind,
+    number: std::num::NonZeroU32,
 }
 
 impl BusId {
-    pub const ALL: [BusId; 4] = [BusId::A1, BusId::A2, BusId::B1, BusId::B2];
+    pub const A1: Self = Self { kind: BusKind::Hardware, number: std::num::NonZeroU32::MIN };
+    pub const A2: Self = Self { kind: BusKind::Hardware, number: std::num::NonZeroU32::new(2).unwrap() };
+    pub const B1: Self = Self { kind: BusKind::Virtual, number: std::num::NonZeroU32::MIN };
+    pub const B2: Self = Self { kind: BusKind::Virtual, number: std::num::NonZeroU32::new(2).unwrap() };
+    pub const DEFAULTS: [Self; 4] = [Self::A1, Self::A2, Self::B1, Self::B2];
+    #[deprecated(note = "Use AppState.buses for configured outputs or DEFAULTS for a new profile.")]
+    pub const ALL: [Self; 4] = Self::DEFAULTS;
 
-    /// Lowercase node-name fragment: `lm.bus.a1`.
-    pub fn node_base(&self) -> String {
-        format!("lm.bus.{}", format!("{self:?}").to_lowercase())
+    pub fn new(kind: BusKind, number: u32) -> Option<Self> {
+        Some(Self { kind, number: std::num::NonZeroU32::new(number)? })
+    }
+
+    pub fn kind(self) -> BusKind { self.kind }
+    pub fn number(self) -> u32 { self.number.get() }
+
+    pub fn node_base(self) -> String {
+        format!("lm.bus.{}", self.to_string().to_ascii_lowercase())
+    }
+}
+
+impl std::fmt::Display for BusId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let prefix = match self.kind { BusKind::Hardware => 'A', BusKind::Virtual => 'B' };
+        write!(f, "{prefix}{}", self.number)
+    }
+}
+
+impl std::fmt::Debug for BusId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::str::FromStr for BusId {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (kind, digits) = if let Some(s) = value.strip_prefix('A') { (BusKind::Hardware, s) }
+            else if let Some(s) = value.strip_prefix('B') { (BusKind::Virtual, s) }
+            else { return Err("Bus ID must start with A or B."); };
+        if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Bus number must be a positive decimal integer without leading zeros.");
+        }
+        Self::new(kind, digits.parse().map_err(|_| "Invalid bus number.")?).ok_or("Invalid bus number.")
+    }
+}
+
+impl Serialize for BusId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for BusId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -204,9 +261,9 @@ impl BusState {
         format!("{}.in", self.node_base())
     }
 
-    /// Node whose output ports carry the post-limiter signal (meter tap point).
+    /// Node whose output ports carry the post-limiter signal (meter and recorder tap point).
     pub fn tap_node(&self) -> String {
-        if self.target_hw_key.is_some() {
+        if self.id.kind() == BusKind::Hardware {
             format!("{}.out", self.node_base())
         } else {
             self.node_base()
@@ -253,9 +310,56 @@ pub enum Target {
     Bus { bus: BusId },
 }
 
+/// Structural edits run on the engine thread and return the affected stable strip id.
+#[derive(Debug, Clone)]
+pub enum StripEdit {
+    Add { kind: StripKind, label: String, hw_key: Option<String> },
+    Rename { strip: StripId, label: String },
+    Remove { strip: StripId },
+}
+
+#[derive(Debug, Clone)]
+pub enum BusEdit {
+    Add { kind: BusKind, label: String, hw_key: Option<String> },
+    Rename { bus: BusId, label: String },
+    Remove { bus: BusId },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    Record,
+    Playback,
+}
+
+impl MediaKind {
+    /// Internal DSP endpoints whose ports and links are owned by the mixer.
+    /// WirePlumber can reconfigure a Stream/* adapter and suspend it after
+    /// the first buffer when there are no bus links, even with always-process.
+    pub fn node_class(self) -> &'static str {
+        match self {
+            Self::Record => "Filter/Input/Audio",
+            Self::Playback => "Filter/Output/Audio",
+        }
+    }
+}
+
 /// Commands into the engine thread.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EngineCommand {
+    /// The reply channel belongs to this process; it is never part of the wire format.
+    #[serde(skip)]
+    EditStrip { edit: StripEdit, reply: std::sync::mpsc::Sender<Result<StripId, String>> },
+    #[serde(skip)]
+    EditBus { edit: BusEdit, reply: std::sync::mpsc::Sender<Result<BusId, String>> },
+    #[serde(skip)]
+    SetMediaRoutes { kind: MediaKind, node: String, buses: Vec<BusId>, reply: std::sync::mpsc::Sender<Result<(), String>> },
+    /// Update both running transports together. An empty node list only validates the buses.
+    #[serde(skip)]
+    SetSharedMediaRoutes { nodes: Vec<(MediaKind, String)>, buses: Vec<BusId>, reply: std::sync::mpsc::Sender<Result<(), String>> },
+    /// Check a published transport and, when requested, its negotiated links.
+    #[serde(skip)]
+    MediaReady { node: String, require_link: bool, reply: std::sync::mpsc::Sender<bool> },
     SetGain { target: Target, db: f32 },
     SetMute { target: Target, mute: bool },
     SetSolo { strip: StripId, solo: bool },
@@ -301,7 +405,7 @@ mod tests {
             gain_db: 0.0,
             mute: false,
             solo: false,
-            routes: BusId::ALL.iter().map(|b| (*b, false)).collect(),
+            routes: BusId::DEFAULTS.iter().map(|b| (*b, false)).collect(),
             gate: GateParams::default(),
             comp: CompParams::default(),
             eq: EqParams::default(),
@@ -513,8 +617,27 @@ mod tests {
     }
 
     #[test]
-    fn bus_ids_cover_two_hardware_and_two_virtual() {
-        assert_eq!(BusId::ALL.len(), 4);
-        assert_eq!(BusId::ALL, [BusId::A1, BusId::A2, BusId::B1, BusId::B2]);
+    fn default_profile_starts_with_two_hardware_and_two_virtual() {
+        assert_eq!(BusId::DEFAULTS.len(), 4);
+        assert_eq!(BusId::DEFAULTS, [BusId::A1, BusId::A2, BusId::B1, BusId::B2]);
+    }
+}
+
+#[cfg(test)]
+mod dynamic_bus_ids {
+    use super::*;
+
+    #[test]
+    fn wire_ids_and_map_keys_remain_canonical() {
+        for text in ["A1", "B2", "A35", "B4294967295"] {
+            let id: BusId = text.parse().unwrap();
+            assert_eq!(id.to_string(), text);
+            assert_eq!(serde_json::to_value(id).unwrap(), text);
+            let map: BTreeMap<BusId, bool> = serde_json::from_value(serde_json::json!({text: true})).unwrap();
+            assert_eq!(map.get(&id), Some(&true));
+        }
+        for text in ["", "A", "B0", "A01", "A+2", "C2", "b3", "A4294967296", " A4"] {
+            assert!(text.parse::<BusId>().is_err(), "accepted {text}");
+        }
     }
 }

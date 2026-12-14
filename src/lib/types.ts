@@ -1,9 +1,22 @@
 /** Mirrors crates/lm-protocol (serde-renamed to camelCase at the IPC boundary). */
 
-export type BusId = "A1" | "A2" | "B1" | "B2";
-export const BUS_IDS: BusId[] = ["A1", "A2", "B1", "B2"];
+export type BusId = `A${number}` | `B${number}`;
+export type BusKind = "hardware" | "virtual";
 
 export type StripKind = "virtual" | "hardware";
+
+export interface RecorderStatus {
+  recording: boolean;
+  buses: BusId[];
+  path: string | null;
+  lastRecordingPath: string | null;
+  elapsedMs: number;
+  error: string | null;
+  playing: boolean;
+  playbackPath: string | null;
+  playbackElapsedMs: number;
+  playbackError: string | null;
+}
 
 export interface GateParams {
   enabled: boolean;

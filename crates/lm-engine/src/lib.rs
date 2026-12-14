@@ -11,3 +11,7 @@ pub mod meter;
 pub mod params;
 pub mod persist;
 pub mod registry;
+
+mod strip_edit;
+mod bus_edit;
+mod media_routes;

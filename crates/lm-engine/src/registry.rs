@@ -50,7 +50,8 @@ pub struct GraphModel {
 
 impl GraphModel {
     pub fn node_by_name(&self, name: &str) -> Option<&NodeInfo> {
-        self.nodes.values().find(|n| n.name == name)
+        // During a module replacement the previous globals may still be retiring.
+        self.nodes.values().filter(|n| n.name == name).max_by_key(|n| n.serial)
     }
 
     /// Ports of a node in a given direction, keyed by channel.

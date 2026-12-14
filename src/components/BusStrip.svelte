@@ -11,10 +11,11 @@
 
   interface Props {
     bus: BusState;
+    onedit: () => void;
   }
-  let { bus }: Props = $props();
+  let { bus, onedit }: Props = $props();
 
-  let isVirtual = $derived(bus.targetHwKey === null);
+  let isVirtual = $derived(bus.id.startsWith("B"));
   let deviceOptions = $derived(
     isVirtual
       ? []
@@ -27,10 +28,11 @@
   );
 </script>
 
-<div class="strip" class:offline={!bus.online}>
+<div class="strip" data-bus-id={bus.id} class:offline={!bus.online}>
   <StripHeader
     label={bus.label}
     busBadge={bus.id}
+    {onedit}
     deviceValue={bus.targetHwKey}
     {deviceDisplay}
     {deviceOptions}
@@ -69,8 +71,8 @@
 
 <style>
   .strip {
-    width: var(--bus-w);
-    flex: none;
+    min-width: 0;
+    width: 100%;
     background: var(--bg-2);
     border: 1px solid var(--border-0);
     border-radius: 4px;

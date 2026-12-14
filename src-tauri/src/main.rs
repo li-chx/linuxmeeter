@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod recorder;
+mod recording_ui;
+
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use lm_protocol::{
-    AppState, BusId, CompParams, EngineCommand, EngineEvent, EqParams, GateParams, LimiterParams,
-    StripId, Target,
+    AppState, BusEdit, BusId, BusKind, CompParams, EngineCommand, EngineEvent, EqParams, GateParams, LimiterParams,
+    StripEdit, StripId, StripKind, Target,
 };
 use tauri::{Emitter, Manager};
 
@@ -28,6 +31,75 @@ fn get_state(data: tauri::State<AppData>) -> Result<AppState, String> {
         std::thread::sleep(Duration::from_millis(100));
     }
     Err("engine not ready".into())
+}
+
+async fn edit<T: Send + 'static>(
+    data: tauri::State<'_, AppData>,
+    command: impl FnOnce(std::sync::mpsc::Sender<Result<T, String>>) -> EngineCommand,
+) -> Result<(), String> {
+    let (reply, result) = std::sync::mpsc::channel();
+    send(&data, command(reply))?;
+    tauri::async_runtime::spawn_blocking(move || result.recv())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|_| "Engine stopped during mixer edit.".to_string())??;
+    Ok(())
+}
+
+async fn edit_strip(data: tauri::State<'_, AppData>, change: StripEdit) -> Result<(), String> {
+    edit(data, |reply| EngineCommand::EditStrip { edit: change, reply }).await
+}
+
+async fn edit_bus(data: tauri::State<'_, AppData>, change: BusEdit) -> Result<(), String> {
+    edit(data, |reply| EngineCommand::EditBus { edit: change, reply }).await
+}
+
+#[tauri::command]
+async fn add_bus(
+    data: tauri::State<'_, AppData>,
+    kind: BusKind,
+    label: String,
+    hw_key: Option<String>,
+) -> Result<(), String> {
+    edit_bus(data, BusEdit::Add { kind, label, hw_key }).await
+}
+
+#[tauri::command]
+async fn rename_bus(
+    data: tauri::State<'_, AppData>,
+    bus: BusId,
+    label: String,
+) -> Result<(), String> {
+    edit_bus(data, BusEdit::Rename { bus, label }).await
+}
+
+#[tauri::command]
+async fn remove_bus(data: tauri::State<'_, AppData>, bus: BusId) -> Result<(), String> {
+    edit_bus(data, BusEdit::Remove { bus }).await
+}
+
+#[tauri::command]
+async fn add_strip(
+    data: tauri::State<'_, AppData>,
+    kind: StripKind,
+    label: String,
+    hw_key: Option<String>,
+) -> Result<(), String> {
+    edit_strip(data, StripEdit::Add { kind, label, hw_key }).await
+}
+
+#[tauri::command]
+async fn rename_strip(
+    data: tauri::State<'_, AppData>,
+    strip_id: StripId,
+    label: String,
+) -> Result<(), String> {
+    edit_strip(data, StripEdit::Rename { strip: strip_id, label }).await
+}
+
+#[tauri::command]
+async fn remove_strip(data: tauri::State<'_, AppData>, strip_id: StripId) -> Result<(), String> {
+    edit_strip(data, StripEdit::Remove { strip: strip_id }).await
 }
 
 #[tauri::command]
@@ -138,13 +210,32 @@ fn main() {
         .init();
 
     let engine = lm_engine::engine::spawn();
+    let mut engine_thread = Some(engine.thread);
     let cmd_tx = engine.cmd_tx.clone();
     let state: Arc<RwLock<Option<AppState>>> = Arc::new(RwLock::new(None));
 
     tauri::Builder::default()
         .manage(AppData { cmd_tx: engine.cmd_tx.clone(), state: state.clone() })
+        .manage(recorder::Recorder::default())
         .invoke_handler(tauri::generate_handler![
             get_state,
+            add_strip,
+            rename_strip,
+            remove_strip,
+            add_bus,
+            rename_bus,
+            remove_bus,
+            recording_ui::start_recording,
+            recording_ui::stop_recording,
+            recording_ui::set_media_routes,
+            recording_ui::get_recording_directory,
+            recording_ui::set_recording_directory,
+            recording_ui::choose_recording_directory,
+            recording_ui::open_playback_file,
+            recording_ui::use_last_recording,
+            recording_ui::start_playback,
+            recording_ui::stop_playback,
+            recording_ui::recorder_status,
             set_gain,
             set_mute,
             set_solo,
@@ -185,6 +276,7 @@ fn main() {
             let show = tauri::menu::MenuItem::with_id(app, "show", "Show mixer", true, None::<&str>)?;
             let quit = tauri::menu::MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = tauri::menu::Menu::with_items(app, &[&show, &quit])?;
+            app.manage(show);
             tauri::tray::TrayIconBuilder::with_id("main")
                 .icon(app.default_window_icon().expect("window icon").clone())
                 .tooltip("linuxmeeter")
@@ -223,11 +315,14 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("error building linuxmeeter")
-        .run(move |_app, event| {
+        .run(move |app, event| {
             if let tauri::RunEvent::Exit = event {
+                app.state::<recorder::Recorder>().shutdown();
                 // Graceful engine shutdown -> modules unload -> zero lm.* nodes left.
                 let _ = cmd_tx.send(EngineCommand::Shutdown);
-                std::thread::sleep(Duration::from_millis(200));
+                if let Some(thread) = engine_thread.take() {
+                    let _ = thread.join();
+                }
             }
         });
 }

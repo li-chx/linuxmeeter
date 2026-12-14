@@ -6,8 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A VoiceMeeter-style virtual audio mixer for Linux: Tauri 2 shell + Svelte 5 frontend +
 a Rust PipeWire engine. Input strips (hardware capture or virtual sinks apps play into)
-run gate → comp → EQ, feed a routing matrix, and land on four buses (A1/A2 → hardware
-sinks, B1/B2 → virtual microphones). DSP is the LSP LV2 plugins hosted inside
+run gate → comp → EQ, feed a routing matrix, and land on configurable buses
+(A → hardware sinks, B → virtual microphones). DSP is the LSP LV2 plugins hosted inside
 `libpipewire-module-filter-chain`.
 
 ## Commands
@@ -102,16 +102,22 @@ in-process `libpipewire-module-filter-chain` module loaded via the FFI shim in
 
 **Cleanliness invariant: `pw-dump` must show zero `lm.*` nodes after the app exits.**
 That is why modules are loaded into our own context and why `RunEvent::Exit` sends
-`Shutdown` and sleeps briefly before the process dies.
+`Shutdown` and joins the engine thread after stopping playback and recording.
 
 Node naming is the stable identity used everywhere (profiles, routes, links) — see the
 `node_base()` / `control_node()` / `out_node()` / `in_node()` / `tap_node()` helpers on
 `StripState` and `BusState` in lm-protocol. Never key anything on transient PipeWire
 global ids.
 
-Changing a strip's capture device or an A-bus's target is a **module reload**
-(`reload_strip` / `reload_bus`): node names stay identical, so the LinkManager's desired
+Changing a strip's capture device or an A-bus's target reloads its module.
+Node names stay identical, so the LinkManager's desired
 routes and the meter tap re-link automatically as new ports appear.
+
+Use the current `AppState.buses` for routing and UI. `BusId::DEFAULTS` only
+describes a fresh profile. Recorder and player streams use transient links
+managed by `media_routes.rs`. Both transports share one selection of buses,
+including the empty selection for silence. Keep this transient routing out
+of the profile. The recording folder lives separately in `recorder.toml`.
 
 ### Routing (`links.rs`)
 
@@ -219,8 +225,8 @@ plus on shutdown. `sanitize()` clears state that must not survive a restart (sol
 - **`mockup/index.html` is the living design spec**; `src/styles/tokens.css` is the
   ported single source of truth for color/layout. Accent is amber `#FFB020`. Use the
   tokens, don't hardcode colors.
-- The window is **non-resizable** and self-sizes: `StripRack.svelte` measures its groups
-  and calls `setContentSize` whenever the strip/bus population changes.
+- The window is resizable. `StripRack.svelte` reflows its groups within the
+  compositor's available space. Input and bus edits preserve the user's window size.
 - Tauri 2 window APIs silently no-op without `src-tauri/capabilities/default.json`
   granting `core:window:allow-*`. Don't remove or trim that file.
 - WebKitGTK caches Vite modules across dev-server restarts and renders the UI unstyled;

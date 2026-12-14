@@ -48,7 +48,7 @@ spike: ## Headless single strip: set comp:cr 8 | setdb gate:gt -30 | vol 0.5 | q
 test: test-rust test-ui ## Run all tests that need no audio system
 
 test-rust: ## Rust unit tests (audio integration tests are skipped)
-	$(CARGO) test -p lm-protocol -p lm-engine
+	$(CARGO) test --workspace
 
 test-ui: ## Frontend unit tests (vitest)
 	$(PNPM) test
@@ -56,6 +56,8 @@ test-ui: ## Frontend unit tests (vitest)
 test-audio: ## Integration tests against a private throwaway PipeWire daemon
 	./scripts/with-test-daemon.sh \
 		$(CARGO) test -p lm-engine --test audio -- --ignored --test-threads=1
+	./scripts/with-test-daemon.sh \
+		$(CARGO) test -p linuxmeeter -- --ignored --test-threads=1
 
 test-all: test test-audio ## Everything, including the audio integration tests
 

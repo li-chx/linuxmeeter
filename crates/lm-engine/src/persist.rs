@@ -2,17 +2,26 @@
 //!
 //! `config.toml` holds app-level settings (currently the last profile name);
 //! `profiles/<name>.toml` holds everything needed to rebuild the mixer.
+//! `recorder.toml` stores the user-selected recording directory separately.
 //! Identity is by `node.name` — never transient PipeWire ids.
 
 use std::fs;
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use lm_protocol::{BusState, StripKind, StripState};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
+    /// Persist the two independent ID sequences even if a family's last bus is removed.
+    #[serde(default)]
+    pub last_bus_numbers: std::collections::BTreeMap<lm_protocol::BusKind, u32>,
+    /// Monotonic within a profile so a removed sink is never reassigned to a different input.
+    #[serde(default)]
+    pub last_strip_id: lm_protocol::StripId,
     #[serde(default)]
     pub take_default_output: bool,
     pub strips: Vec<StripState>,
@@ -50,6 +59,37 @@ pub fn save_config(config: &Config) -> io::Result<()> {
     atomic_write(&config_dir().join("config.toml"), &toml)
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecorderConfig {
+    directory: Option<PathBuf>,
+}
+
+pub fn load_recording_directory() -> io::Result<Option<PathBuf>> {
+    read_recording_directory(&config_dir().join("recorder.toml"))
+}
+
+fn read_recording_directory(path: &Path) -> io::Result<Option<PathBuf>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let config: RecorderConfig = toml::from_str(&text)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    Ok(config.directory)
+}
+
+pub fn save_recording_directory(directory: &Path) -> io::Result<()> {
+    write_recording_directory(&config_dir().join("recorder.toml"), directory)
+}
+
+fn write_recording_directory(path: &Path, directory: &Path) -> io::Result<()> {
+    let config = RecorderConfig { directory: Some(directory.to_owned()) };
+    let text = toml::to_string_pretty(&config).map_err(io::Error::other)?;
+    atomic_write(path, &text)
+}
+
 pub fn load_profile(name: &str) -> Option<Profile> {
     let path = config_dir().join("profiles").join(format!("{name}.toml"));
     let text = fs::read_to_string(&path).ok()?;
@@ -75,6 +115,7 @@ pub fn save_profile(name: &str, profile: &Profile) -> io::Result<()> {
 
 /// Reset transient runtime state that should never survive a restart.
 fn sanitize(p: &mut Profile) {
+    p.last_strip_id = p.last_strip_id.max(p.strips.iter().map(|s| s.id).max().unwrap_or(0));
     for s in &mut p.strips {
         s.solo = false;
         // `online` is recomputed against the live registry at build time.
@@ -86,17 +127,46 @@ fn sanitize(p: &mut Profile) {
         }
     }
     for b in &mut p.buses {
+        let last = p.last_bus_numbers.entry(b.id.kind()).or_default();
+        *last = (*last).max(b.id.number());
         b.online = true;
     }
 }
 
-fn atomic_write(path: &std::path::Path, contents: &str) -> io::Result<()> {
+fn atomic_write(path: &Path, contents: &str) -> io::Result<()> {
+    static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("toml.tmp");
-    fs::write(&tmp, contents)?;
-    fs::rename(&tmp, path)
+    let permissions = match fs::metadata(path) {
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    // Stage privately and uniquely even if two app instances save at once.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    let (tmp, mut file) = loop {
+        let seq = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let result = (|| {
+        file.write_all(contents.as_bytes())?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -106,7 +176,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn routes(on: &[BusId]) -> BTreeMap<BusId, bool> {
-        BusId::ALL.iter().map(|b| (*b, on.contains(b))).collect()
+        BusId::DEFAULTS.iter().map(|b| (*b, on.contains(b))).collect()
     }
 
     fn strip(id: u32, kind: StripKind) -> StripState {
@@ -128,6 +198,8 @@ mod tests {
 
     fn profile(strips: Vec<StripState>) -> Profile {
         Profile {
+            last_bus_numbers: Default::default(),
+            last_strip_id: strips.iter().map(|s| s.id).max().unwrap_or(0),
             take_default_output: false,
             strips,
             buses: vec![BusState {
@@ -214,7 +286,7 @@ mod tests {
 
         assert!(back.take_default_output);
         assert_eq!(back.strips[0].gain_db, -13.5);
-        assert_eq!(back.strips[0].routes[&BusId::B1], true);
+        assert!(back.strips[0].routes[&BusId::B1]);
         assert_eq!(back.strips[0].gate.threshold_db, -33.0);
         assert_eq!(back.strips[0].hw_key.as_deref(), Some("alsa_input.usb-foo"));
         assert_eq!(back.buses[0].target_hw_key.as_deref(), Some("alsa_output.hdmi"));
@@ -277,6 +349,60 @@ releaseMs = 50.0
         assert_eq!(back.strips[0].gain_db, -6.0);
         sanitize(&mut back);
         assert_eq!(back.strips[0].eq.bands.len(), 8, "defaults then migration give a full band set");
+    }
+
+    #[test]
+    fn recorder_file_tracks_changes_and_reports_invalid_data() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("linuxmeeter-recorder-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("recorder.toml");
+        let mixer_config = dir.join("config.toml");
+        fs::write(&mixer_config, "last_profile = 'Live'").unwrap();
+
+        assert_eq!(read_recording_directory(&path).unwrap(), None);
+        write_recording_directory(&path, &dir).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::write(&path, "# default recording directory").unwrap();
+        assert_eq!(read_recording_directory(&path).unwrap(), None);
+
+        for name in ["Session A", "录音 \"B\""] {
+            let recording_dir = dir.join(name);
+            write_recording_directory(&path, &recording_dir).unwrap();
+            assert_eq!(read_recording_directory(&path).unwrap(), Some(recording_dir));
+        }
+        assert_eq!(fs::read_to_string(&mixer_config).unwrap(), "last_profile = 'Live'");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+
+        let choices = [dir.join("A"), dir.join("B"), dir.join("C")];
+        let start = std::sync::Barrier::new(choices.len());
+        std::thread::scope(|scope| {
+            let path = path.as_path();
+            let start = &start;
+            for choice in &choices {
+                scope.spawn(move || {
+                    start.wait();
+                    write_recording_directory(path, choice).unwrap();
+                });
+            }
+        });
+        assert!(choices.contains(&read_recording_directory(&path).unwrap().unwrap()));
+
+        for invalid in ["directory =", "directory = 42", "directroy = '/typo'"] {
+            fs::write(&path, invalid).unwrap();
+            assert_eq!(read_recording_directory(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+        assert!(read_recording_directory(&dir).is_err());
+
+        let destination = dir.join("not-a-file.toml");
+        fs::create_dir(&destination).unwrap();
+        assert!(write_recording_directory(&destination, &dir).is_err());
+        assert!(!fs::read_dir(&dir).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

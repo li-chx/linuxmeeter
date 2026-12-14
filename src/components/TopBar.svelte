@@ -2,9 +2,11 @@
   import { onMount } from "svelte";
   import { ipc } from "../lib/ipc";
   import { mixer } from "../lib/state/mixer.svelte";
-  import { startDragging } from "../lib/window";
+  import { startDragging, toggleMaximize } from "../lib/window";
   import WindowControls from "./WindowControls.svelte";
+  import RecorderShortcut from "./RecorderShortcut.svelte";
 
+  let defaultInput = $derived(mixer.strips.find((strip) => strip.kind === "virtual"));
   let autostart = $state(false);
   onMount(async () => {
     autostart = await ipc.getAutostart();
@@ -16,16 +18,17 @@
 
   /** Drag only from non-interactive surface (buttons stop propagation naturally
    *  because we check the event target). */
-  function onpointerdown(e: PointerEvent) {
+  function onmousedown(e: MouseEvent) {
     if (e.button !== 0) return;
     const el = e.target as HTMLElement;
     if (el.closest("button, input, [data-no-drag]")) return;
-    void startDragging();
+    if (e.detail === 2) void toggleMaximize();
+    else void startDragging();
   }
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -- window-drag surface, not a semantic control -->
-<header class="topbar" {onpointerdown}>
+<header class="topbar" {onmousedown}>
   <div class="wordmark">LINUXMEETER</div>
   <div class="center">
     <button class="chip" title="Profile">
@@ -38,7 +41,8 @@
       class="toggle"
       class:active={mixer.takeDefaultOutput}
       aria-pressed={mixer.takeDefaultOutput}
-      title="Route all desktop audio through the System strip (makes linuxmeeter the default output device)"
+      disabled={!defaultInput && !mixer.takeDefaultOutput}
+      title={defaultInput ? `Route desktop audio through ${defaultInput.label} as the default output` : "Add a virtual input to route desktop audio"}
       onclick={() => mixer.setDefaultOutput(!mixer.takeDefaultOutput)}
     >
       DEFAULT OUT
@@ -52,6 +56,7 @@
     >
       AUTOSTART
     </button>
+    <RecorderShortcut />
   </div>
   <button class="iconbtn" title="Settings">
     <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
@@ -97,9 +102,13 @@
     margin: 0 auto;
     display: flex;
     align-items: center;
+    min-width: 0;
     gap: 6px;
   }
   .chip {
+    max-width: 135px;
+    overflow: hidden;
+    white-space: nowrap;
     height: 24px;
     padding: 0 8px;
     display: flex;
@@ -135,6 +144,23 @@
     color: var(--accent);
     border-color: var(--accent);
   }
+  .toggle:disabled { opacity: 0.5; cursor: default; }
+  @media (max-width: 900px) {
+    .topbar { gap: 5px; padding-left: 8px; }
+    .wordmark { font-size: 10px; letter-spacing: 0.08em; }
+    .chip { max-width: 85px; }
+  }
+  @media (max-width: 780px) {
+    .topbar { height: auto; min-height: var(--topbar-h); flex-wrap: wrap; }
+    .wordmark { flex: 1; }
+    .center {
+      order: 3;
+      flex-basis: 100%;
+      flex-wrap: wrap;
+      justify-content: center;
+      padding: 0 8px 7px 0;
+    }
+  }
   .chip svg {
     color: var(--text-3);
   }
@@ -150,5 +176,8 @@
   .iconbtn:hover {
     background: var(--bg-4);
     color: var(--text-1);
+  }
+  @media (max-width: 540px) {
+    .chip, .iconbtn { display: none; }
   }
 </style>

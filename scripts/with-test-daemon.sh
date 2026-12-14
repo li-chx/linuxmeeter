@@ -77,7 +77,7 @@ EOF
 done
 
 XDG_RUNTIME_DIR="$DIR/run" XDG_CONFIG_HOME="$DIR/config" PIPEWIRE_CORE=lm-test \
-    pipewire </dev/null >"$DIR/daemon.log" 2>&1 &
+    pipewire </dev/null >&2 &
 DAEMON_PID=$!
 
 # Wait for the socket rather than sleeping a fixed amount.
@@ -87,7 +87,6 @@ for _ in $(seq 100); do
 done
 if [ ! -S "$DIR/run/lm-test" ]; then
     echo "with-test-daemon: daemon failed to start" >&2
-    cat "$DIR/daemon.log" >&2
     exit 1
 fi
 
@@ -96,14 +95,4 @@ export XDG_CONFIG_HOME="$DIR/config"
 export PIPEWIRE_REMOTE=lm-test
 export LM_TEST_DAEMON=1
 
-set +e
 "$@"
-status=$?
-set -e
-
-# Surface daemon complaints when the command failed — they usually explain why.
-if [ $status -ne 0 ] && [ -s "$DIR/daemon.log" ]; then
-    echo "--- test daemon log ---" >&2
-    tail -30 "$DIR/daemon.log" >&2
-fi
-exit $status

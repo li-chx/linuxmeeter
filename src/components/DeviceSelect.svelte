@@ -4,126 +4,62 @@
     label: string;
   }
   interface Props {
+    label: string;
     value: string | null;
     display: string;
     options: Option[];
     onchange?: (value: string) => void;
     disabled?: boolean;
   }
-  let { value, display, options, onchange, disabled = false }: Props = $props();
-
-  let open = $state(false);
-  let root: HTMLDivElement;
-
-  function onWindowPointerDown(e: PointerEvent) {
-    if (open && root && !root.contains(e.target as Node)) open = false;
-  }
+  let { label, value, display, options, onchange, disabled = false }: Props = $props();
 </script>
 
-<svelte:window onpointerdown={onWindowPointerDown} />
-
-<div class="wrap" bind:this={root}>
-  <button
-    class="dev"
+<div class="wrap">
+  <!-- The native popup escapes scrolling racks and strip stacking contexts. -->
+  <select
+    aria-label={label}
+    title={display}
+    value={value ?? ""}
     {disabled}
-    aria-haspopup="listbox"
-    aria-expanded={open}
-    onclick={() => {
-      if (!disabled) open = !open;
-    }}
+    onchange={(event) => onchange?.(event.currentTarget.value)}
   >
-    <span>{display}</span>
-    <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
-      <path d="M2.5 4l2.5 2.5L7.5 4" stroke="currentColor" stroke-width="1.25" />
-    </svg>
-  </button>
-  {#if open}
-    <div class="menu" role="listbox">
-      {#each options as opt}
-        <button
-          class="item"
-          role="option"
-          aria-selected={opt.value === value}
-          class:selected={opt.value === value}
-          onclick={() => {
-            open = false;
-            onchange?.(opt.value);
-          }}
-        >
-          {opt.label}
-        </button>
-      {/each}
-    </div>
-  {/if}
+    {#if !options.some((option) => option.value === value)}
+      <option value={value ?? ""} disabled>{display}</option>
+    {/if}
+    {#each options as option (option.value)}
+      <option value={option.value}>{option.label}</option>
+    {/each}
+  </select>
+  <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+    <path d="m2.5 4 2.5 2.5L7.5 4" stroke="currentColor" stroke-width="1.25" />
+  </svg>
 </div>
 
 <style>
-  .wrap {
-    position: relative;
-  }
-  .dev {
+  .wrap { position: relative; min-width: 0; }
+  select {
+    display: block;
     width: 100%;
     height: 22px;
-    padding: 0 6px;
-    display: flex;
-    align-items: center;
-    gap: 4px;
+    padding: 0 18px 0 6px;
+    appearance: none;
+    color-scheme: dark;
     background: var(--bg-3);
     border: 1px solid var(--border-0);
     border-radius: 2px;
     box-shadow: inset 0 1px 0 var(--hl-top);
-    font-size: 11px;
+    font: 11px var(--ui);
     color: var(--text-2);
-    text-align: left;
-  }
-  .dev:hover:not(:disabled) {
-    background: var(--bg-4);
-    color: var(--text-1);
-  }
-  .dev:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-  .dev span {
-    flex: 1;
-    white-space: nowrap;
-    overflow: hidden;
     text-overflow: ellipsis;
+    cursor: pointer;
   }
-  .dev svg {
-    flex: none;
-    color: var(--text-3);
-  }
-  .menu {
+  select:hover:not(:disabled) { background: var(--bg-4); color: var(--text-1); }
+  select:disabled { opacity: 0.5; cursor: default; }
+  svg {
     position: absolute;
-    top: calc(100% + 2px);
-    left: 0;
-    min-width: 100%;
-    max-width: 220px;
-    z-index: 30;
-    background: var(--bg-3);
-    border: 1px solid var(--border-1);
-    border-radius: 6px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
-    padding: 3px;
-    display: flex;
-    flex-direction: column;
-  }
-  .item {
-    padding: 5px 8px;
-    font-size: 11px;
-    color: var(--text-2);
-    text-align: left;
-    border-radius: 2px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .item:hover {
-    background: var(--bg-4);
-    color: var(--text-1);
-  }
-  .item.selected {
-    color: var(--accent);
+    right: 6px;
+    top: 6px;
+    pointer-events: none;
+    color: var(--text-3);
   }
 </style>

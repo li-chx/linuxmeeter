@@ -33,6 +33,16 @@ impl LinkManager {
         }
     }
 
+    pub fn remove_output(&mut self, output_node: &str) {
+        self.desired.retain(|(out, _)| out != output_node);
+        self.held.retain(|(out, ..), _| out != output_node);
+    }
+
+    pub fn remove_input(&mut self, input_node: &str) {
+        self.desired.retain(|(_, into)| into != input_node);
+        self.held.retain(|(_, into, ..), _| into != input_node);
+    }
+
     pub fn desired(&self) -> impl Iterator<Item = &Route> {
         self.desired.iter()
     }
@@ -100,6 +110,7 @@ impl LinkManager {
 ///   pre-negotiation port order is creation order, which is channel order;
 /// - a *single* output port with no matching input channel (a true mono
 ///   source: MONO/AUX0) fans out to every input port.
+///
 /// Never fans out multi-port outputs — during port arrival a stereo node
 /// briefly has one port, and fanning out then cross-links FL→FR.
 fn match_ports<'a>(outs: &[&'a PortInfo], ins: &[&'a PortInfo]) -> Vec<(&'a PortInfo, &'a PortInfo)> {

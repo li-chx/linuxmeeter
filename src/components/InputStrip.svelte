@@ -14,8 +14,9 @@
 
   interface Props {
     strip: StripState;
+    onedit: () => void;
   }
-  let { strip }: Props = $props();
+  let { strip, onedit }: Props = $props();
 
   let deviceOptions = $derived(
     strip.kind === "hardware"
@@ -24,14 +25,15 @@
   );
   let deviceDisplay = $derived(
     strip.kind === "hardware"
-      ? (mixer.devices.find((d) => d.nodeName === strip.hwKey)?.description ?? strip.hwKey ?? "—")
+      ? (mixer.devices.find((d) => d.nodeName === strip.hwKey)?.description ?? strip.hwKey ?? "Unassigned")
       : `lm.strip.${strip.id}`,
   );
 </script>
 
-<div class="strip" class:offline={!strip.online}>
+<div class="strip" data-strip-id={strip.id} class:offline={!strip.online}>
   <StripHeader
     label={strip.label}
+    {onedit}
     deviceValue={strip.hwKey}
     {deviceDisplay}
     {deviceOptions}
@@ -98,7 +100,7 @@
   <ColorPad {strip} />
 
   <div class="sep"></div>
-  <RoutingToggleGroup routes={strip.routes} ontoggle={(bus, on) => mixer.setRoute(strip.id, bus, on)} />
+  <RoutingToggleGroup buses={mixer.buses} routes={strip.routes} ontoggle={(bus, on) => mixer.setRoute(strip.id, bus, on)} />
 
   <MuteSoloButtons
     mute={strip.mute}
@@ -110,8 +112,8 @@
 
 <style>
   .strip {
-    width: var(--strip-w);
-    flex: none;
+    min-width: 0;
+    width: 100%;
     background: var(--bg-2);
     border: 1px solid var(--border-0);
     border-radius: 4px;

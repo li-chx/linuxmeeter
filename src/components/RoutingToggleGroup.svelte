@@ -1,22 +1,24 @@
 <script lang="ts">
-  import { BUS_IDS, type BusId } from "../lib/types";
+  import type { BusId, BusState, StripState } from "../lib/types";
 
   interface Props {
-    routes: Record<BusId, boolean>;
+    buses: BusState[];
+    routes: StripState["routes"];
     ontoggle: (bus: BusId, on: boolean) => void;
   }
-  let { routes, ontoggle }: Props = $props();
+  let { buses, routes, ontoggle }: Props = $props();
 </script>
 
 <div class="routes">
-  {#each BUS_IDS as bus}
+  {#each buses as bus (bus.id)}
     <button
       class="rbtn"
-      class:active={routes[bus]}
-      aria-pressed={routes[bus]}
-      onclick={() => ontoggle(bus, !routes[bus])}
+      class:active={routes[bus.id]}
+      aria-pressed={!!routes[bus.id]}
+      title={`Route to ${bus.id} · ${bus.label}`}
+      onclick={() => ontoggle(bus.id, !routes[bus.id])}
     >
-      {bus}
+      {bus.id}
     </button>
   {/each}
 </div>
@@ -24,10 +26,20 @@
 <style>
   .routes {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: 22px;
+    align-content: start;
+    max-height: 100px;
+    flex-shrink: 0;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
     gap: 4px;
   }
   .rbtn {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     height: 22px;
     font: 500 10px var(--mono);
     letter-spacing: 0.06em;

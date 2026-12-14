@@ -4,9 +4,9 @@
  * backend. Continuous controls (fader drags) throttle IPC to one call per
  * animation frame, with a guaranteed final send.
  */
-import type { AppState, BusId, BusState, CompParams, DeviceInfo, EqParams, GateParams, LimiterParams, StripState } from "../types";
+import type { AppState, BusId, BusKind, BusState, CompParams, DeviceInfo, EqParams, GateParams, LimiterParams, MeterKey, StripKind, StripState } from "../types";
 import { ipc, type Target } from "../ipc";
-import { ingestFrame } from "./meters";
+import { forgetMeter, ingestFrame } from "./meters";
 
 class MixerStore {
   strips = $state<StripState[]>([]);
@@ -49,6 +49,15 @@ class MixerStore {
   }
 
   #apply(s: AppState, guardDragging = false): void {
+    const removed = (key: MeterKey) => {
+      forgetMeter(key);
+      this.#pendingGain.delete(key);
+      this.#dragging.delete(key);
+    };
+    const stripIds = new Set(s.strips.map((strip) => strip.id));
+    const busIds = new Set(s.buses.map((bus) => bus.id));
+    for (const old of this.strips) if (!stripIds.has(old.id)) removed(`s:${old.id}`);
+    for (const old of this.buses) if (!busIds.has(old.id)) removed(`b:${old.id}`);
     if (guardDragging && this.#dragging.size > 0) {
       // Keep locally-dragged gains; take everything else.
       const held = new Map<string, number>();
@@ -80,8 +89,34 @@ class MixerStore {
     return this.strips.find((s) => s.id === id);
   }
 
+  // Topology changes are confirmed by the engine's state_changed event.
+  // Keep the existing strips visible until creation and profile save succeed.
+  addStrip(kind: StripKind, label: string, hwKey?: string): Promise<void> {
+    return ipc.addStrip(kind, label, hwKey);
+  }
+
+  renameStrip(stripId: number, label: string): Promise<void> {
+    return ipc.renameStrip(stripId, label);
+  }
+
+  removeStrip(stripId: number): Promise<void> {
+    return ipc.removeStrip(stripId);
+  }
+
   bus(id: BusId): BusState | undefined {
     return this.buses.find((b) => b.id === id);
+  }
+
+  addBus(kind: BusKind, label: string, hwKey?: string): Promise<void> {
+    return ipc.addBus(kind, label, hwKey);
+  }
+
+  renameBus(bus: BusId, label: string): Promise<void> {
+    return ipc.renameBus(bus, label);
+  }
+
+  removeBus(bus: BusId): Promise<void> {
+    return ipc.removeBus(bus);
   }
 
   beginGainDrag(target: Target): void {

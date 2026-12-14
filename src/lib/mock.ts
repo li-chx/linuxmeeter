@@ -7,6 +7,7 @@
 import type { AppState, BusId, MeterFrame, StripState } from "./types";
 import type { Ipc, Target } from "./ipc";
 import { powerSum } from "./utils/db";
+import { emptyRecorder } from "./recording";
 
 type SimKind = "speech" | "music" | "steady";
 
@@ -101,6 +102,16 @@ function findStrip(id: number): StripState | undefined {
 }
 
 let mockAutostart = false;
+let lastStripId = Math.max(...state.strips.map((s) => s.id));
+const lastBusNumber = { A: 2, B: 2 };
+
+function publishState(): void {
+  for (const cb of stateSubs) cb(structuredClone(state));
+}
+
+const desktopOnly = async (): Promise<never> => {
+  throw new Error("Recording and playback are available in the desktop app.");
+};
 
 const meterSubs = new Set<(f: MeterFrame) => void>();
 const stateSubs = new Set<(s: AppState) => void>();
@@ -144,6 +155,65 @@ function target(t: Target): { gainDb: number; mute: boolean } | undefined {
 
 export const mockIpc: Ipc = {
   getState: () => Promise.resolve(structuredClone(state)),
+  async addStrip(kind, label, hwKey) {
+    const id = ++lastStripId;
+    const initialRoutes = Object.fromEntries(state.buses.map(({ id }) =>
+      [id, kind === "virtual" && id === "A1"],
+    ));
+    state.strips.push({
+      id, kind, label: label.trim(), hwKey: hwKey || null, online: kind === "virtual" || !!hwKey,
+      gainDb: 0, mute: false, solo: false, routes: initialRoutes,
+      gate: defaultGate(), comp: defaultComp(), eq: defaultEq(),
+    });
+    sims.set(id, makeSim(kind === "virtual" ? "music" : "speech", -18, 5, id));
+    publishState();
+  },
+  async renameStrip(id, label) {
+    const strip = findStrip(id);
+    if (!strip) throw new Error("Input no longer exists.");
+    strip.label = label.trim();
+    publishState();
+  },
+  async removeStrip(id) {
+    state.strips = state.strips.filter((s) => s.id !== id);
+    if (!state.strips.some((s) => s.kind === "virtual")) state.takeDefaultOutput = false;
+    sims.delete(id);
+    publishState();
+  },
+  async addBus(kind, label, hwKey) {
+    const prefix = kind === "hardware" ? "A" : "B";
+    if (prefix === "A" && !hwKey) throw new Error("Choose an output device.");
+    const id: BusId = `${prefix}${++lastBusNumber[prefix]}`;
+    const firstVirtual = state.buses.findIndex((b) => b.id.startsWith("B"));
+    state.buses.splice(prefix === "A" && firstVirtual >= 0 ? firstVirtual : state.buses.length, 0, {
+      id, label: label.trim(), targetHwKey: hwKey ?? null, online: true,
+      gainDb: 0, mute: false, limiter: defaultLimiter(),
+    });
+    for (const s of state.strips) s.routes[id] = false;
+    publishState();
+  },
+  async renameBus(id, label) {
+    const bus = state.buses.find((b) => b.id === id);
+    if (!bus) throw new Error("Bus no longer exists.");
+    bus.label = label.trim();
+    publishState();
+  },
+  async removeBus(id) {
+    state.buses = state.buses.filter((b) => b.id !== id);
+    for (const s of state.strips) delete s.routes[id];
+    publishState();
+  },
+  startRecording: desktopOnly,
+  stopRecording: desktopOnly,
+  getRecordingDirectory: async () => "~/Music",
+  setRecordingDirectory: desktopOnly,
+  chooseRecordingDirectory: desktopOnly,
+  setMediaRoutes: desktopOnly,
+  openPlaybackFile: desktopOnly,
+  useLastRecording: desktopOnly,
+  startPlayback: desktopOnly,
+  stopPlayback: desktopOnly,
+  recorderStatus: async () => emptyRecorder(),
   setGain: (t, db) => {
     const o = target(t);
     if (o) o.gainDb = db;
@@ -186,7 +256,11 @@ export const mockIpc: Ipc = {
   },
   setStripDevice: (stripId, hwKey) => {
     const s = findStrip(stripId);
-    if (s) s.hwKey = hwKey;
+    if (s) {
+      s.hwKey = hwKey;
+      s.online = !!hwKey;
+      publishState();
+    }
     return Promise.resolve();
   },
   setBusTarget: (bus, hwKey) => {

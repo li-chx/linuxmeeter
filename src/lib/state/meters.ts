@@ -65,6 +65,10 @@ function newMeterState(): MeterState {
 const states = new Map<MeterKey, MeterState>();
 const renderers = new Map<MeterKey, () => void>();
 
+export function forgetMeter(key: MeterKey): void {
+  states.delete(key);
+}
+
 export function getMeter(key: MeterKey): MeterState {
   let s = states.get(key);
   if (!s) {

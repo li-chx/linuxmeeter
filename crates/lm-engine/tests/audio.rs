@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lm_engine::filterchain::{bus_args, virtual_strip_args, LoadedModule};
 use lm_engine::links::LinkManager;
@@ -593,4 +593,251 @@ fn gate_threshold_opens_and_closes_the_signal() {
         "gate made little difference: closed {closed:.1} dBFS vs open {open:.1} dBFS"
     );
     assert!(open > -20.0, "gate never reopened (peak {open} dBFS)");
+}
+
+fn wait_for(rig: &Rig, condition: impl Fn(&Rig) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition(rig) {
+        assert!(Instant::now() < deadline, "graph failed to converge");
+        rig.settle(20);
+    }
+}
+
+fn wait_for_mixer(engine: &lm_engine::engine::EngineHandle) {
+    let startup_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let timeout = startup_deadline.saturating_duration_since(Instant::now());
+        if let lm_protocol::EngineEvent::State(s) = engine.evt_rx.recv_timeout(timeout).expect("startup state") {
+            if !s.buses.is_empty() { break; }
+        }
+    }
+
+}
+
+/// Exercise the actual command channel, profile writer, and registry without
+/// sending samples to any sink. The wrapper supplies an isolated config home.
+#[test]
+#[ignore = "requires the private null daemon; run with `make test-audio`"]
+fn live_strip_edits_keep_nodes_routes_and_profile_in_sync() {
+    use lm_engine::engine::{spawn, EngineHandle};
+    use lm_engine::persist;
+    use lm_protocol::{EngineCommand, StripEdit, StripId};
+    use std::sync::mpsc;
+
+    fn edit(engine: &EngineHandle, edit: StripEdit) -> Result<StripId, String> {
+        let (reply, result) = mpsc::channel();
+        engine.cmd_tx.send(EngineCommand::EditStrip { edit, reply }).unwrap();
+        result.recv_timeout(Duration::from_secs(5)).expect("edit acknowledged")
+    }
+    let rig = Rig::new();
+    assert_eq!(std::env::var("PIPEWIRE_REMOTE").as_deref(), Ok("lm-test"));
+    let engine = spawn();
+    wait_for_mixer(&engine);
+
+    let virtual_id = edit(&engine, StripEdit::Add {
+        kind: StripKind::Virtual, label: "Lifecycle game".into(), hw_key: None,
+    }).unwrap();
+    let sink = format!("lm.strip.{virtual_id}");
+    let output = format!("{sink}.out");
+    wait_for(&rig, |r| r.link_count(&output, "lm.bus.a1.in") == 2);
+    let hw_id = edit(&engine, StripEdit::Add {
+        kind: StripKind::Hardware, label: "Unassigned mic".into(), hw_key: None,
+    }).unwrap();
+
+    // Reject a failed profile write without retiring the working strip.
+    let profile = persist::config_dir().join("profiles/Default.toml");
+    let saved_profile = profile.with_extension("saved");
+    std::fs::rename(&profile, &saved_profile).unwrap();
+    std::fs::create_dir(&profile).unwrap();
+    let failed = edit(&engine, StripEdit::Rename { strip: virtual_id, label: "Unsaved".into() });
+    std::fs::remove_dir(&profile).unwrap();
+    std::fs::rename(&saved_profile, &profile).unwrap();
+    assert!(failed.unwrap_err().contains("save"));
+    assert_eq!(persist::load_profile("Default").unwrap().strips.iter()
+        .find(|s| s.id == virtual_id).unwrap().label, "Lifecycle game");
+
+    edit(&engine, StripEdit::Rename { strip: virtual_id, label: "Renamed game".into() }).unwrap();
+    wait_for(&rig, |r| {
+        let s = r.state.borrow();
+        let matching: Vec<_> = s.model.nodes.values().filter(|n| n.name == sink).collect();
+        matching.len() == 1 && matching[0].description == "Renamed game"
+            && r.link_count(&output, "lm.bus.a1.in") == 2
+    });
+    assert!(!rig.node_exists(&format!("lm.strip.{hw_id}")));
+    assert!(!rig.node_exists(&format!("lm.strip.{hw_id}.cap")));
+    assert!(!rig.node_exists(&format!("lm.strip.{hw_id}.out")));
+    assert_eq!(rig.link_count(&output, "lm.bus.a2.in"), 0);
+    assert_eq!(rig.link_count(&output, "lm.bus.b1.in"), 0);
+    assert_eq!(rig.link_count(&output, "lm.bus.b2.in"), 0);
+
+    edit(&engine, StripEdit::Remove { strip: virtual_id }).unwrap();
+    wait_for(&rig, |r| !r.node_exists(&sink) && !r.node_exists(&output)
+        && !r.node_exists(&format!("lm.meter.s{virtual_id}")));
+    let saved = persist::load_profile("Default").unwrap();
+    assert!(saved.strips.iter().all(|s| s.id != virtual_id));
+    assert!(saved.strips.iter().any(|s| s.id == hw_id && !s.online));
+    edit(&engine, StripEdit::Remove { strip: hw_id }).unwrap();
+    engine.cmd_tx.send(EngineCommand::Shutdown).unwrap();
+    engine.thread.join().unwrap();
+    wait_for(&rig, |r| !r.node_exists("lm.bus.a1.in"));
+}
+
+#[test]
+#[ignore = "requires the private null daemon; run with `make test-audio`"]
+fn live_buses_and_media_routes_survive_replacement_and_release_their_nodes() {
+    use lm_engine::engine::{spawn, EngineHandle};
+    use lm_engine::persist;
+    use lm_protocol::{BusEdit, BusId, BusKind, EngineCommand, MediaKind};
+    use std::sync::mpsc;
+
+    fn edit(engine: &EngineHandle, edit: BusEdit) -> Result<BusId, String> {
+        let (reply, result) = mpsc::channel();
+        engine.cmd_tx.send(EngineCommand::EditBus { edit, reply }).unwrap();
+        result.recv_timeout(Duration::from_secs(5)).expect("output edit acknowledged")
+    }
+    fn select(engine: &EngineHandle, kind: MediaKind, node: &str, buses: &[BusId]) -> Result<(), String> {
+        let (reply, result) = mpsc::channel();
+        engine.cmd_tx.send(EngineCommand::SetMediaRoutes {
+            kind, node: node.into(), buses: buses.to_vec(), reply,
+        }).unwrap();
+        result.recv_timeout(Duration::from_secs(5)).expect("media routes acknowledged")
+    }
+    fn ready(engine: &EngineHandle, node: &str, require_link: bool) -> bool {
+        let (reply, result) = mpsc::channel();
+        engine.cmd_tx.send(EngineCommand::MediaReady { node: node.into(), require_link, reply }).unwrap();
+        result.recv_timeout(Duration::from_secs(5)).expect("media readiness acknowledged")
+    }
+    fn node_serial(rig: &Rig, name: &str) -> Option<u64> {
+        rig.state.borrow().model.node_by_name(name).map(|n| n.serial)
+    }
+    // External clients only need stereo ports. Loading LSP plugins on this
+    // second main loop would access PipeWire's process-wide LV2 URI map
+    // concurrently with the real engine's DSP graphs.
+    fn external_endpoint(input: &str, input_class: &str, output: &str) -> String {
+        serde_json::json!({
+            "filter.graph": {
+                "nodes": [
+                    { "type": "builtin", "name": "left", "label": "copy" },
+                    { "type": "builtin", "name": "right", "label": "copy" }
+                ],
+                "inputs": ["left:In", "right:In"],
+                "outputs": ["left:Out", "right:Out"]
+            },
+            "capture.props": {
+                "node.name": input, "media.class": input_class,
+                "audio.position": ["FL", "FR"], "node.autoconnect": false
+            },
+            "playback.props": {
+                "node.name": output, "media.class": MediaKind::Playback.node_class(),
+                "audio.position": ["FL", "FR"], "node.autoconnect": false
+            }
+        }).to_string()
+    }
+    const RECORD: &str = "lm.media.record.12345.1";
+    const PLAYBACK: &str = "lm.media.playback.12345.2";
+    const ALTERNATE: &str = "alsa_output.lm-test-alternate";
+    let mut rig = Rig::new();
+    assert_eq!(std::env::var("PIPEWIRE_REMOTE").as_deref(), Ok("lm-test"));
+    let engine = spawn();
+    wait_for_mixer(&engine);
+    let add = |kind, name: &str, target: Option<&str>| BusEdit::Add {
+        kind, label: name.into(), hw_key: target.map(str::to_owned),
+    };
+    assert!(edit(&engine, add(BusKind::Hardware, "Invalid", None)).is_err());
+    assert!(edit(&engine, add(BusKind::Hardware, "Invalid", Some("lm.bus.b1"))).is_err());
+    assert!(edit(&engine, add(BusKind::Virtual, "Invalid", Some(SINK))).is_err());
+    let a = edit(&engine, add(BusKind::Hardware, "Venue", Some(SINK))).unwrap();
+    let b = edit(&engine, add(BusKind::Virtual, "Remote stream", None)).unwrap();
+    assert!(a.number() >= 3 && b.number() >= 3);
+    let saved = persist::load_profile("Default").unwrap();
+    assert!(saved.strips.iter().all(|s| s.routes.get(&a) == Some(&false) && s.routes.get(&b) == Some(&false)));
+    assert!(saved.buses.windows(2).all(|pair| pair[0].id.kind() <= pair[1].id.kind()));
+
+    // Reserve both directions before the clients publish their streams.
+    select(&engine, MediaKind::Record, RECORD, &[a,b]).unwrap();
+    select(&engine, MediaKind::Playback, PLAYBACK, &[a,b]).unwrap();
+    assert!(edit(&engine, BusEdit::Remove { bus: a }).is_err());
+    assert!(!ready(&engine, RECORD, true) && !ready(&engine, PLAYBACK, true));
+    rig.load(&external_endpoint(RECORD, MediaKind::Record.node_class(), "lm.test.collector.out"));
+    rig.load(&external_endpoint("lm.test.player", "Audio/Sink", PLAYBACK));
+    let a_in = format!("{}.in", a.node_base());
+    let b_in = format!("{}.in", b.node_base());
+    let a_out = format!("{}.out", a.node_base());
+    let b_out = b.node_base();
+    let discard = format!("{PLAYBACK}.discard");
+    let both_routed = |r: &Rig| r.link_count(&a_out, RECORD) == 2 && r.link_count(&b_out, RECORD) == 2
+        && r.link_count(PLAYBACK, &a_in) == 2 && r.link_count(PLAYBACK, &b_in) == 2;
+    wait_for(&rig, |r| both_routed(r) && ready(&engine, RECORD, true) && ready(&engine, PLAYBACK, true));
+    let shared = |nodes: Vec<(MediaKind, String)>, buses: &[BusId]| {
+        let (reply, ack) = mpsc::channel();
+        engine.cmd_tx.send(EngineCommand::SetSharedMediaRoutes {
+            nodes, buses: buses.to_vec(), reply,
+        }).unwrap();
+        ack.recv_timeout(Duration::from_secs(5)).expect("shared routes acknowledged")
+    };
+    let decks = vec![(MediaKind::Record, RECORD.into()), (MediaKind::Playback, PLAYBACK.into())];
+    // An exited second deck must leave the first deck's routes intact.
+    assert!(shared(vec![decks[0].clone(), (MediaKind::Playback, "lm.media.playback.12345.999".into())], &[b]).is_err());
+    assert!(shared(decks.clone(), &["A9999".parse().unwrap()]).is_err());
+    rig.settle(60);
+    assert!(both_routed(&rig));
+    shared(decks.clone(), &[]).unwrap();
+    wait_for(&rig, |r| {
+        let state = r.state.borrow();
+        let record = state.model.node_by_name(RECORD).unwrap().id;
+        let player = state.model.node_by_name(PLAYBACK).unwrap().id;
+        let Some(sink) = state.model.node_by_name(&discard) else { return false };
+        state.model.links.values().all(|link| link.input_node != record &&
+            (link.output_node != player || link.input_node == sink.id)) &&
+            state.model.node_ports(sink.id, PortDirection::Out).is_empty() &&
+            r.link_count(PLAYBACK, &discard) == 2
+    });
+    assert!(ready(&engine, RECORD, false) && ready(&engine, PLAYBACK, false));
+    assert!(!ready(&engine, RECORD, true) && !ready(&engine, PLAYBACK, true));
+    shared(decks.clone(), &[a, b]).unwrap();
+    wait_for(&rig, |r| both_routed(r) && ready(&engine, PLAYBACK, true));
+    // UI changes can arrive before PipeWire announces the links removed by a clear.
+    let (reply, ack) = mpsc::channel();
+    for buses in [vec![], vec![a, b]] {
+        engine.cmd_tx.send(EngineCommand::SetSharedMediaRoutes {
+            nodes: decks.clone(), buses, reply: reply.clone(),
+        }).unwrap();
+    }
+    for _ in 0..2 {
+        ack.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    }
+    rig.settle(120);
+    wait_for(&rig, |r| both_routed(r) && ready(&engine, RECORD, true) && ready(&engine, PLAYBACK, true));
+    let b_serial = node_serial(&rig, &b_out);
+    edit(&engine, BusEdit::Rename { bus: b, label: "Film mix".into() }).unwrap();
+    wait_for(&rig, |r| node_serial(r, &b_out) != b_serial && both_routed(r)
+        && r.state.borrow().model.node_by_name(&b_out).is_some_and(|n| n.description == "Film mix"));
+
+    rig.load(&external_endpoint(ALTERNATE, "Audio/Sink", "lm.test.alternate.out"));
+    wait_for(&rig, |r| r.node_exists(ALTERNATE));
+    let a_serial = node_serial(&rig, &a_out);
+    engine.cmd_tx.send(EngineCommand::SetBusTarget { bus: a, hw_key: ALTERNATE.into() }).unwrap();
+    wait_for(&rig, |r| node_serial(r, &a_out) != a_serial && both_routed(r));
+
+    select(&engine, MediaKind::Record, RECORD, &[b]).unwrap();
+    select(&engine, MediaKind::Playback, PLAYBACK, &[a]).unwrap();
+    wait_for(&rig, |r| r.link_count(&a_out, RECORD) == 0 && r.link_count(&b_out, RECORD) == 2
+        && r.link_count(PLAYBACK, &a_in) == 2 && r.link_count(PLAYBACK, &b_in) == 0);
+    assert!(edit(&engine, BusEdit::Remove { bus: b }).is_err());
+    select(&engine, MediaKind::Record, RECORD, &[]).unwrap();
+    assert!(!ready(&engine, RECORD, true));
+    edit(&engine, BusEdit::Remove { bus: b }).unwrap();
+    assert!(edit(&engine, BusEdit::Remove { bus: a }).is_err());
+    // A process can exit before sending its explicit 'clear'. Disconnect releases its buses.
+    rig.modules.remove(1);
+    wait_for(&rig, |r| !r.node_exists(PLAYBACK) && !r.node_exists(&discard));
+    wait_for(&rig, |_| edit(&engine, BusEdit::Remove { bus: a }).is_ok());
+    assert!(!ready(&engine, PLAYBACK, true));
+    select(&engine, MediaKind::Playback, PLAYBACK, &[]).unwrap();
+    wait_for(&rig, |r| !r.node_exists(&a_in) && !r.node_exists(&b_out));
+    let saved = persist::load_profile("Default").unwrap();
+    assert!(saved.strips.iter().all(|s| !s.routes.contains_key(&a) && !s.routes.contains_key(&b)));
+    assert!(saved.last_bus_numbers[&BusKind::Hardware] >= a.number());
+    engine.cmd_tx.send(EngineCommand::Shutdown).unwrap();
+    engine.thread.join().unwrap();
 }
